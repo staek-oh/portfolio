@@ -1,0 +1,222 @@
+---
+title: "심박수 통계 관리 플랫폼"
+slug: "heart-rate-platform"
+tag: "PLATFORM"
+tagColor: "teal"
+status: "완료"
+techStack: ["Python", "Django", "Redis", "Celery", "Docker"]
+summary: "학교·피트니스센터에 설치된 심박수 측정 기기의 데이터를 수집하고 통계를 제공하는 B2B 플랫폼"
+---
+
+## 문제 상황
+
+SI사에서 수주한 B2B 프로젝트로, 학교와 피트니스센터에 설치된 심박수 측정 기기로부터 데이터를 수집하고
+통계를 제공하는 서비스입니다. 백엔드 담당자가 저 혼자였기 때문에 환경 세팅, DB 설계, API 설계,
+기능 구현, 배포까지 전 과정을 담당했습니다. Python 경험이 없는 상태로 시작해서, Claude Code를
+활용해 학습하며 구현했습니다.
+
+## Docker 빌드 시간 단축
+
+배포/CI 파이프라인에서 이미지 빌드마다 시간이 오래 걸려서, 요구사항 변경이나 QA 피드백을 반영하고
+배포하는 주기가 계속 늘어지는 게 불편했습니다. 이 지점에서 Dockerfile의 레이어 구조를 다시
+들여다보기 시작했습니다.
+
+**문제 1. 반복되는 시스템 패키지 재설치**
+
+`prod` 스테이지가 매번 `python:3.12-slim`부터 새로 시작하면서, 이미 `base` 스테이지에서 설치해둔
+apt 패키지 30여 개를 매 빌드마다 다시 설치하고 있었습니다.
+
+```dockerfile
+# Before
+FROM python:3.12-slim AS prod
+
+# After
+FROM base AS prod
+```
+
+`base`를 상속받는 것만으로 패키지 재설치 과정 자체를 없앴습니다.
+
+**문제 2. Playwright 캐싱 시도와 롤백**
+
+Playwright 브라우저 바이너리 설치가 매 빌드 다운로드로 시간을 많이 잡아먹어서, BuildKit의
+cache mount로 캐싱을 시도했습니다.
+
+```dockerfile
+RUN --mount=type=cache,id=playwright,target=/playwright-cache \
+    PLAYWRIGHT_BROWSERS_PATH=/playwright-cache uv run playwright install chromium && \
+    cp -r /playwright-cache /root/.cache/ms-playwright
+```
+
+적용은 됐지만 이후 크로스플랫폼 환경에서 캐시 마운트 동작이 일관되지 않는 문제를 발견했고,
+"빠른 빌드"보다 "예측 가능한 빌드"가 낫다고 판단해서 캐시 없이 매번 새로 설치하는 방식으로
+되돌렸습니다.
+
+**측정**
+
+캐시를 완전히 비운 cold build와 캐시 적용 build의 시간을 비교하는 스크립트를 작성해 성능을
+확인했습니다.
+
+```bash
+docker builder prune -af --filter "until=0s"
+docker rmi "${IMAGE_NAME}"
+
+BUILD_START=$(date +%s)
+docker compose build --no-cache "${SERVICE_NAME}"
+BUILD_END=$(date +%s)
+
+echo "빌드 시간: $((BUILD_END - BUILD_START))초"
+```
+
+체감상 30~50% 정도 단축된 것으로 기억하지만, 당시 로그를 남겨두지 않아 정확한 수치로 제시하긴
+어렵습니다. 스크립트는 재사용 가능한 형태로 남아있어 필요하면 다시 측정할 수 있습니다.
+
+## Redis + Celery 백그라운드 처리
+
+**배경**
+
+PDF 생성 요청이 동기 처리라, PDF 하나를 만들 때마다 Playwright로 페이지를 렌더링하고 변환하는 데
+요청당 수십 초가 걸렸습니다. 이 작업이 API 요청을 그대로 블로킹하고 있어서, 사용자는 응답이 올
+때까지 수십 초를 기다려야 했습니다.
+
+**해결 1. 페이지 렌더링 병렬화**
+
+여러 페이지를 순차적으로 하나씩 처리하던 방식을 `asyncio.gather`로 병렬 처리하도록 바꿨습니다.
+
+```python
+# Before: 순차 처리 (URL 하나씩 blocking)
+main_pdf = cls.generate_pdf_from_url(url=main_url)
+lesson_pdf = cls.generate_pdf_from_url(url=lesson_url)
+
+# After: asyncio.gather로 병렬 처리
+async def generate_single_pdf(url, index):
+    page = await context.new_page()
+    await page.goto(url, wait_until='networkidle', timeout=60000)
+    return (index, await page.pdf(...))
+
+tasks = [generate_single_pdf(url, i) for i, url in enumerate(urls)]
+results = await asyncio.gather(*tasks, return_exceptions=True)
+```
+
+**해결 2. Celery + Redis로 작업 자체를 큐로 분리**
+
+병렬화만으로는 요청 자체가 여전히 블로킹이었기 때문에, PDF 생성 작업을 Celery 큐로 넘기고
+API는 작업 등록 여부만 즉시 응답하도록 구조를 바꿨습니다.
+
+```
+POST /v1/pdf-jobs/
+  → PdfJob.objects.create(status=QUEUED)       # DB에 Job 등록
+  → generate_pdf_task.delay(job_id, access_token)  # Celery 큐에 위임
+  ← 202 Accepted (즉시 응답)
+
+GET /v1/pdf-jobs/{job_id}/
+  ← { status: "queued" | "processing" | "done" | "failed", pdf_url }
+```
+
+작업 상태는 별도 모델로 추적해서, 클라이언트가 폴링으로 진행 상황을 확인할 수 있게 했습니다.
+
+```python
+class PdfJob(BaseModel):
+    class Status(models.TextChoices):
+        QUEUED = "queued"
+        PROCESSING = "processing"
+        DONE = "done"
+        FAILED = "failed"
+
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.QUEUED)
+    pdf_url = models.URLField(blank=True, null=True)
+    error_message = models.TextField(blank=True, null=True)
+```
+
+Celery 워커는 별도 컨테이너로 분리해서 API 서버와 독립적으로 스케일링할 수 있게 했습니다.
+
+```yaml
+celery_worker:
+  build:
+    context: ./backend
+    target: ${ENVIRONMENT:-dev}
+  command: celery -A config worker --loglevel=info
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+```
+
+**결과**
+
+요청당 수십 초가 걸리던 PDF 생성이 API 입장에서는 즉시 응답(202)으로 바뀌었고, 실제 생성은
+백그라운드에서 처리되어 사용자는 상태를 폴링하며 기다릴 수 있게 됐습니다.
+
+## 회복 구간 판단 로직
+
+**배경**
+
+운동 후 심박수가 떨어지는 "회복 구간"을 그래프에 표시해야 했는데, 초 단위 raw 데이터를 그대로
+순회하며 판단하면 노이즈(일시적인 심박 상승)에 취약해서 구간이 중간에 끊기거나 실제보다 짧게
+잘리는 문제가 있었습니다.
+
+**문제 1. 초 단위 순회 → 슬라이딩 윈도우로 전환**
+
+처음에는 피크 이후 raw 데이터를 초 단위로 순회하면서, 심박수 감소 추세가 일정 시간 이상 이어지는
+구간을 직접 탐색했습니다.
+
+```python
+# Before: 초 단위 raw 데이터를 순회하며 감소 구간을 직접 탐색
+# ±10 bpm 허용, 2초 간격 허용, 300초 상한선으로 일일이 체크
+if time_diff <= 2.0 and hr_ok:
+    current_period.append(data)
+```
+
+이 방식은 순간적인 심박 튐 하나에도 구간 판단이 흔들렸습니다. 그래서 raw 데이터를 1분 단위로
+집계(bin)해 노이즈를 먼저 없앤 뒤, 6분짜리 슬라이딩 윈도우를 이동시키며 "처음 3분간 하락폭이
+가장 큰 구간"을 선택하는 방식으로 바꿨습니다.
+
+```python
+# After: 1분 bin 집계 후 6분 슬라이딩 윈도우로 최대 하락 구간 탐색
+WINDOW_SIZE = 6
+for i in range(len(all_minute_values) - WINDOW_SIZE + 1):
+    window = all_minute_values[i:i + WINDOW_SIZE]
+    if window[0]['y'] > window[3]['y']:  # 첫 3분간 하락 조건
+        total_drop = window[0]['y'] - window[3]['y']
+        if total_drop > best_total_drop:
+            best_window = window
+```
+
+**문제 2. 회복 시작 시점 탐지 개선**
+
+회복 구간의 시작점(심박 구간 Z5→Z4 전환)을 잡을 때도 처음에는 조건에 맞는 첫 번째 지점을
+찾으면 바로 멈추는 방식이었는데, 그 지점이 실제로 회복이 시작되는 지점이 아닌 경우가 있었습니다.
+
+```python
+# Before: 첫 번째 전환 지점을 찾으면 바로 종료
+# Z5→Z4 전환 첫 번째 지점을 단순 탐색 (break)
+```
+
+그래서 후보 지점을 전부 수집한 다음, 각 후보 이후 구간에서 "하락 횟수"와 "총 하락폭"으로
+점수를 매겨 가장 적절한 후보를 선택하도록 바꿨습니다.
+
+```python
+# After: 후보를 전부 수집한 뒤 스코어링으로 최적 후보 선택
+def score_candidate(start_idx, hr_averages):
+    # 이후 구간에서 하락 횟수, 총 하락폭 계산
+    return (decline_count, total_drop, len(remaining))
+
+def select_best_candidate(candidates, hr_averages):
+    # (decline_count, total_drop) 튜플 비교로 최적 후보 선택
+    if (decline_count, total_drop) > best_score:
+        best_idx = idx
+```
+
+탐지 우선순위는 Z5→Z4 전환, 그다음 Z4→Z3 전환, 마지막으로 최대 심박수 이후 5분 윈도우 내
+최대 하락 구간 순으로 두어, 조건에 맞는 전환 지점이 없을 때도 항상 판단 가능하도록 했습니다.
+
+**결과**
+
+노이즈에 흔들리지 않고 안정적으로 회복 구간을 판단할 수 있게 됐고, 조건에 맞는 명확한 전환
+지점이 없는 예외적인 데이터에도 우선순위 로직으로 항상 구간을 잡아낼 수 있게 됐습니다.
+
+## 성과
+
+실제 고객사에 납품되어 학교·피트니스센터 현장에서 운영되었습니다. 다만 외주 프로젝트 특성상
+코드와 인프라가 모두 인수인계되어, 사후에 정량적인 지표를 측정할 수는 없었습니다. 이 경험 이후로는
+프로젝트 초기부터 모니터링을 심어 지표를 남기려 하고 있습니다.
