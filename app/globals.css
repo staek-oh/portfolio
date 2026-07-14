@@ -1,0 +1,36 @@
+@import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap');
+
+:root {
+  --bg: #0A0E17;
+  --surface: #131A28;
+  --surface-2: #1B2434;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --text-primary: #EDF1F7;
+  --text-muted: #8A94AA;
+  --amber: #E8A33D;
+  --amber-dim: rgba(232, 163, 61, 0.14);
+  --teal: #4FD1C5;
+  --teal-dim: rgba(79, 209, 197, 0.14);
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body {
+  background: var(--bg);
+  color: var(--text-primary);
+  font-family: 'Inter', sans-serif;
+}
+
+a {
+  color: inherit;
+}
+
+ul {
+  list-style: none;
+}
